@@ -547,7 +547,10 @@ class BaleVpnService : VpnService() {
 
             for ((addr, prefix) in PUBLIC_IPV4_ROUTES) builder.addRoute(addr, prefix)
 
-            val fd = builder.establish() ?: run { Log.e(TAG, "VPN: TUN establish failed"); return }
+            val fd = builder.establish() ?: run {
+                Log.e(TAG, "VPN: TUN establish failed")
+                return SessionOutcome.Fatal("VPN permission missing — tap Start again.", rejected = false)
+            }
             tunFd = fd
             Log.d(TAG, "VPN: TUN up (10.8.0.2/24)")
 
