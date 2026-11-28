@@ -1,0 +1,273 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+
+<LinearLayout
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:orientation="vertical" android:padding="24dp" android:gravity="center_horizontal">
+
+    <ImageView
+        android:layout_width="100dp" android:layout_height="100dp"
+        android:src="@drawable/ic_title"
+        android:layout_gravity="center_horizontal"
+        android:scaleType="fitCenter"
+        android:layout_marginBottom="8dp"/>
+
+    <TextView
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:text="Bale VPN"
+        android:textSize="26sp" android:textStyle="bold"
+        android:layout_marginBottom="2dp"/>
+
+    <!-- Logged-in account name. Populated once BaleWsClient.loadSelf() resolves. -->
+    <TextView
+        android:id="@+id/tvSelfName"
+        android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:textSize="13sp" android:alpha="0.6"
+        android:layout_marginBottom="20dp"
+        android:visibility="gone"/>
+
+    <!-- ── Main card ─────────────────────────────────────────────────────── -->
+    <com.google.android.material.card.MaterialCardView
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
+        app:cardCornerRadius="16dp"
+        app:cardElevation="2dp">
+
+    <LinearLayout
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:padding="20dp">
+
+        <!-- WS status + connect — shared by both modes -->
+        <TextView android:id="@+id/tvWsStatus"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:textSize="13sp" android:alpha="0.6"
+            android:layout_marginBottom="8dp"
+            android:visibility="gone"/>
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnWs"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginBottom="20dp"
+            android:text="Connect"
+            android:visibility="gone"/>
+
+        <!-- Mode toggle — exactly one must always be selected -->
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/toggleMode"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginBottom="20dp"
+            app:singleSelection="true"
+            app:selectionRequired="true">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnModeClient"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Client"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnModeServer"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="0dp" android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Server"/>
+
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <!-- ── CLIENT section ──────────────────────────────────────────── -->
+        <LinearLayout android:id="@+id/layoutClient"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView android:id="@+id/tvPeer"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:textSize="15sp" android:alpha="0.7"
+                android:gravity="center"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginBottom="16dp"
+                android:visibility="gone"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSelectPeer"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="Select Peer"
+                android:layout_marginBottom="8dp"/>
+
+            <!-- Start / Disconnect — single button that toggles the
+                 tunnel (with SOCKS5 listener) on or off. Text and
+                 colour change with state. The VPN toggle below
+                 controls device-wide TUN routing on top. -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnVpn"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="Start"
+                android:layout_marginBottom="8dp"
+                android:visibility="gone"/>
+
+            <TextView android:id="@+id/tvStats"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:fontFamily="monospace"
+                android:textSize="12sp" android:alpha="0.6"
+                android:gravity="center"
+                android:layout_gravity="center_horizontal"
+                android:visibility="gone"/>
+
+            <!-- ── Tunnel-up panel: VPN toggle + LAN proxy section ───── -->
+            <LinearLayout android:id="@+id/layoutSocks5"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:layout_marginTop="16dp"
+                android:visibility="gone">
+
+                <!-- VPN toggle: route this device's own traffic through
+                     the tunnel (VpnService TUN). Sits above the SOCKS5
+                     section so the relationship "VPN on top of proxy"
+                     is visually obvious. -->
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/swVpn"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="VPN"
+                    android:textSize="15sp"
+                    android:showText="false"
+                    android:textOn=""
+                    android:textOff=""/>
+
+                <!-- SOCKS5 proxy: label + port + toggle on one row.
+                     Independent of VPN; other devices on the same
+                     LAN can use this device's tunnel as a proxy. -->
+                <LinearLayout
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:layout_marginTop="16dp">
+
+                    <TextView
+                        android:layout_width="0dp" android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="SOCKS5 proxy"
+                        android:textSize="15sp"/>
+
+                    <EditText
+                        android:id="@+id/etSocks5Port"
+                        android:layout_width="72dp" android:layout_height="wrap_content"
+                        android:inputType="number"
+                        android:hint="1080"
+                        android:text="1080"
+                        android:textSize="14sp"
+                        android:gravity="end"
+                        android:layout_marginEnd="8dp"
+                        android:importantForAutofill="no"
+                        tools:ignore="LabelFor"/>
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/swSocks5"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:showText="false"
+                        android:textOn=""
+                        android:textOff=""/>
+                </LinearLayout>
+
+                <TextView android:id="@+id/tvSocks5Status"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:textSize="11sp" android:alpha="0.6"
+                    android:fontFamily="monospace"
+                    android:layout_marginTop="4dp"
+                    android:visibility="gone"/>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:layout_marginTop="8dp">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Auto-reconnect (safe backoff)"
+                        android:textSize="13sp"/>
+
+                    <com.google.android.material.switchmaterial.SwitchMaterial
+                        android:id="@+id/swAutoReconnect"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:showText="false"
+                        android:textOn=""
+                        android:textOff=""/>
+                </LinearLayout>
+            </LinearLayout>
+
+        </LinearLayout>
+
+        <!-- ── SERVER section ──────────────────────────────────────────── -->
+        <LinearLayout android:id="@+id/layoutServer"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView android:id="@+id/tvServerStatus"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Server Inactive"
+                android:textSize="15sp" android:alpha="0.7"
+                android:layout_gravity="center_horizontal"
+                android:layout_marginBottom="12dp"/>
+
+            <TextView android:id="@+id/tvContactNote"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="ⓘ Bale only allows calls between contacts. Anyone who wants to connect through you must already be in your contact list."
+                android:textSize="12sp" android:alpha="0.7"
+                android:layout_marginBottom="12dp"
+                android:padding="8dp"
+                android:background="?android:attr/colorBackground"/>
+
+            <!-- Pending connection requests -->
+            <TextView android:id="@+id/tvPendingHeader"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Pending Requests"
+                android:textSize="13sp" android:alpha="0.6"
+                android:layout_marginBottom="4dp"
+                android:visibility="gone"/>
+
+            <LinearLayout android:id="@+id/llPending"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:layout_marginBottom="8dp"
+                android:visibility="gone"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnManageContacts"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginBottom="8dp"
+                android:text="Contacts"/>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnManageAdmission"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="Manage Clients"/>
+
+        </LinearLayout>
+
+    </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <!-- Logout — outside the card -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnLogout"
+        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="Logout"/>
+
+</LinearLayout>
+</ScrollView>

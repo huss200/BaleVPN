@@ -1,0 +1,683 @@
+package ai.bale.proxy
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.util.Log
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.onSubscription
+
+private const val TAG = "BaleProxy"
+
+class BaleVpnService : VpnService() {
+
+    private var tunFd:     ParcelFileDescriptor? = null
+    /** Peer id we dialled — stored so reconnect logic and the
+     *  stats UI can correlate the live session to a contact. */
+    private var dialedPeerId: String? = null
+    /** The LiveKit data-channel transport. Present once
+     *  startVpn has begun setup. */
+    private var transport: LkTunnel?            = null
+    /** Per-session subscriber on [ClientTunnelManager.events]. */
+    private var sessionsJob: Job?                = null
+    private var wakeLock:  PowerManager.WakeLock? = null
+    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    /** Independent scope for teardown work. Kept outside [scope]
+     *  so `stopVpn()`'s internal `scope.cancelChildren()` can't
+     *  self-cancel the coroutine that called it. Currently
+     *  no-op (stopVpn is fully sync) but adding any suspend
+     *  call inside stopVpn would immediately turn the self-
+     *  cancel into a wedge — keep the scopes separate. */
+    private val teardownScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile private var stopped = false
+    @Volatile private var userStopped = false
+
+    companion object {
+        const val EXTRA_PEER_ID   = "peerId"
+        const val EXTRA_PEER_TYPE = "peerType"
+        const val ACTION_STOP     = "ai.bale.proxy.STOP"
+        private const val NOTIF_ID = 1
+        private const val CHANNEL  = "vpn"
+        private const val ALERT_CHANNEL  = "vpn_alerts"
+        private const val ALERT_NOTIF_ID = 2
+        // @Volatile — both flags are written from the service's
+        // Dispatchers.Default coroutines (startVpn / stopVpn /
+        // onPermanentDisconnect) and read from the Main-thread UI
+        // poller. Without the barrier the UI sees stale `true` after
+        // a permanent disconnect, the Disconnect button persists, and
+        // tapping it just bounces an ACTION_STOP intent off a dead
+        // service that no longer touches these flags.
+        @Volatile var isRunning   = false
+        @Volatile var isConnected = false
+        @Volatile var isReconnecting: Boolean = false
+        @Volatile var reconnectAttempt: Int = 0
+        @Volatile var reconnectMaxAttempts: Int = 10
+        @Volatile var reconnectRetryAtMs: Long = 0L
+        @Volatile var reconnectReason: String? = null
+        @Volatile var rxPkts: Long = 0; @Volatile var rxBytes: Long = 0
+        @Volatile var txPkts: Long = 0; @Volatile var txBytes: Long = 0
+
+
+        // Public IPv4 CIDR blocks: 0.0.0.0/0 minus RFC1918, loopback, link-local.
+        val PUBLIC_IPV4_ROUTES = listOf(
+            "1.0.0.0" to 8,   "2.0.0.0" to 7,   "4.0.0.0" to 6,   "8.0.0.0" to 7,
+            "11.0.0.0" to 8,  "12.0.0.0" to 6,  "16.0.0.0" to 4,  "32.0.0.0" to 3,
+            "64.0.0.0" to 3,  "96.0.0.0" to 5,  "104.0.0.0" to 5, "112.0.0.0" to 5,
+            "120.0.0.0" to 6, "124.0.0.0" to 7, "126.0.0.0" to 8,
+            "128.0.0.0" to 3, "160.0.0.0" to 5, "168.0.0.0" to 8,
+            "169.0.0.0" to 9, "169.128.0.0" to 10, "169.192.0.0" to 11, "169.224.0.0" to 12,
+            "169.240.0.0" to 13, "169.248.0.0" to 14, "169.252.0.0" to 15, "169.255.0.0" to 16,
+            "170.0.0.0" to 7, "172.0.0.0" to 12, "172.32.0.0" to 11, "172.64.0.0" to 10,
+            "172.128.0.0" to 9, "173.0.0.0" to 8, "174.0.0.0" to 7, "176.0.0.0" to 4,
+            "192.0.0.0" to 10, "192.64.0.0" to 10, "192.128.0.0" to 11, "192.160.0.0" to 13,
+            "192.169.0.0" to 16, "192.170.0.0" to 15, "192.172.0.0" to 14, "192.176.0.0" to 12,
+            "192.192.0.0" to 10, "193.0.0.0" to 8, "194.0.0.0" to 7, "196.0.0.0" to 6,
+            "200.0.0.0" to 5, "208.0.0.0" to 4,
+        )
+
+        /** Live reference to the running VPN's transport, so mid-session
+         *  preference flips (VPN / SOCKS5 toggles) reach the currently-
+         *  attached tunnel without waiting for a fresh startVpn. Set by
+         *  `startVpn` after `transport.connect`, cleared by `stopVpn`. */
+        @Volatile private var liveTransport: LkTunnel? = null
+
+        /** Live reference to the running service instance — needed to
+         *  construct `VpnService.Builder()` at runtime (the Builder is
+         *  an inner class of `VpnService` and must be instantiated
+         *  against an active service). Set in `onCreate`, cleared in
+         *  `onDestroy`. */
+        @Volatile private var instance: BaleVpnService? = null
+
+        /** Bring up the TUN at runtime against the live tunnel.
+         *  Assumes the user has already granted VPN permission via
+         *  `VpnService.prepare(...)` in an Activity context. Returns
+         *  true on success; false if no live tunnel or no service
+         *  instance or `establish()` failed (e.g. permission missing). */
+        @JvmStatic
+        fun enableTun(): Boolean {
+            val svc = instance ?: return false
+            val t   = liveTransport ?: return false
+            return svc.attachTunNow(t)
+        }
+
+        /** Drop the TUN at runtime: the LK tunnel + SOCKS5 listener
+         *  (if up) stay running, but the device's own traffic stops
+         *  routing through the tunnel. Idempotent. */
+        @JvmStatic
+        fun disableTun() {
+            liveTransport?.detachTun()
+        }
+
+        /** Currently-bound SOCKS5 port (0 = not running). Surfaced so the
+         *  UI can label the toggle with the active port. */
+        @Volatile var socks5Port: Int = 0
+
+        /** Enable the LAN-facing SOCKS5 listener on the live VPN tunnel.
+         *  Returns the bound port (matches `port` unless `0` was passed
+         *  for OS-assign), or `0` on failure / no live tunnel. Returns as
+         *  soon as the listener binds; the QUIC handshake to the peer
+         *  warms in the background, so a non-zero return does NOT mean the
+         *  proxy is usable yet — gate on [`quicConnected`]. */
+        @JvmStatic
+        fun enableSocks5(port: Int): Int {
+            val t = liveTransport ?: return 0
+            val bound = t.enableSocks5Server(port)
+            socks5Port = bound
+            return bound
+        }
+
+        /** True once the QUIC client to the peer is up — i.e. the SOCKS5
+         *  proxy can actually carry traffic. The UI shows the proxy
+         *  address only when this is true. */
+        @JvmStatic
+        fun quicConnected(): Boolean = liveTransport?.isQuicConnected() ?: false
+
+        /** Tear down the SOCKS5 listener. Idempotent. */
+        @JvmStatic
+        fun disableSocks5() {
+            liveTransport?.disableSocks5Server()
+            socks5Port = 0
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
+    /** Build a VpnService TUN and hand its fd to the live tunnel.
+     *  Called from the companion `enableTun()` when the user toggles
+     *  the VPN switch on at runtime. Assumes VPN permission was
+     *  already granted via `VpnService.prepare(...)` in an Activity
+     *  context; if not, `establish()` returns null and we surface
+     *  false so MainActivity can re-prompt. */
+    private fun attachTunNow(transport: LkTunnel): Boolean {
+        val builder = Builder()
+            .setSession("Bale VPN")
+            .addAddress("10.8.0.2", 24)
+            .addRoute("::", 0)
+            .addDnsServer("8.8.8.8")
+            .addDnsServer("217.218.155.155")
+            .setMtu(1000)
+            .addDisallowedApplication(packageName)
+        for ((addr, prefix) in PUBLIC_IPV4_ROUTES) builder.addRoute(addr, prefix)
+        val fd = builder.establish() ?: run {
+            Log.e(TAG, "VPN: runtime TUN establish failed (permission not granted?)")
+            return false
+        }
+        Log.d(TAG, "VPN: runtime TUN up (10.8.0.2/24)")
+        transport.attachTun(fd.detachFd())
+        return true
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            Log.d(TAG, "VpnService: received STOP action (stopped=$stopped isRunning=$isRunning)")
+            userStopped = true
+            isRunning = false
+            isConnected = false
+            clearReconnectState()
+            teardownScope.launch { stopVpn() }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val peerId = peerIdFromIntent(intent) ?: run {
+            Log.d(TAG, "VpnService: no peer to dial, aborting")
+            return START_NOT_STICKY
+        }
+        dialedPeerId = peerId
+        userStopped = false
+        stopped = false
+        clearReconnectState()
+
+        isRunning = true
+        startForeground(NOTIF_ID, buildNotification("VPN active"))
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BaleProxy:VpnWakeLock").also { it.acquire() }
+        scope.launch { runVpnWithReconnect(peerId) }
+        return START_STICKY
+    }
+
+    override fun onRevoke() {
+        Log.d(TAG, "VpnService: onRevoke called by system")
+        userStopped = true
+        clearReconnectState()
+        teardownScope.launch { stopVpn() }
+        super.onRevoke()
+    }
+
+    /** Resolve the peer to dial from intent extras / prefs. The
+     *  peer is the Bale `uid` as a decimal string — matches the
+     *  shape `BaleSignaling.placeCall` consumes. */
+    private fun peerIdFromIntent(intent: Intent?): String? {
+        val prefs = getSharedPreferences("config", MODE_PRIVATE)
+        val fromIntent = intent?.getIntExtra(EXTRA_PEER_ID, 0)?.takeIf { it != 0 }
+        val fromPrefs  = prefs.getString("peerId", "")?.toIntOrNull()
+        return (fromIntent ?: fromPrefs)?.toString()
+    }
+
+    /** Ensure the WS is up before placing a call. We need it briefly
+     *  for `place_call`; once the LK side is up the Rust rule engine's
+     *  call_active gate (auto-flipped by the global LK observer) pauses
+     *  the WS again. */
+    private suspend fun ensureWsUp(): Boolean {
+        val sig = BaleConnection.signaling ?: run {
+            Log.e(TAG, "VPN: BaleSignaling not initialised")
+            return false
+        }
+        val token = getSharedPreferences("config", MODE_PRIVATE)
+            .getString("token", "").orEmpty()
+        if (token.isEmpty()) { Log.e(TAG, "VPN: no saved token"); return false }
+        // sig.connect() clears user_disconnect and installs the token;
+        // the Rust rule engine evaluates and brings the WS up.
+        if (!sig.isConnected) sig.connect()
+        // Wait up to 10s for the WS handshake to complete.
+        var retries = 0
+        while (!sig.isConnected && retries++ < 20) delay(500)
+        return sig.isConnected
+    }
+
+    private sealed class SessionOutcome {
+        object CleanStop : SessionOutcome()
+        data class Fatal(val reason: String, val rejected: Boolean) : SessionOutcome()
+        data class Disconnected(val uptimeMs: Long) : SessionOutcome()
+        data class Recoverable(val reason: String) : SessionOutcome()
+    }
+
+    private fun clearReconnectState() {
+        isReconnecting = false
+        reconnectAttempt = 0
+        reconnectMaxAttempts = 10
+        reconnectRetryAtMs = 0L
+        reconnectReason = null
+    }
+
+    private fun computeBackoffDelayMs(failures: Int): Long {
+        val baseSecs = when {
+            failures <= 1 -> 5L
+            failures == 2 -> 15L
+            failures == 3 -> 30L
+            failures == 4 -> 60L
+            else          -> 120L
+        }
+        val jitterSecs = (1..5).random().toLong()
+        return (baseSecs + jitterSecs) * 1000L
+    }
+
+    private suspend fun runVpnWithReconnect(peerId: String) {
+        var consecutiveFailures = 0
+        try {
+            while (scope.isActive && !userStopped) {
+                clearReconnectState()
+                updateNotification("VPN connecting…")
+                val outcome = startVpnOnce(peerId)
+                cleanupSession()
+
+                if (userStopped || !scope.isActive) break
+
+                val retryReason = when (outcome) {
+                    is SessionOutcome.CleanStop -> break
+                    is SessionOutcome.Fatal -> {
+                        val title = if (outcome.rejected) "Bale VPN — rejected" else "Bale VPN — stopped"
+                        showAlert(title, outcome.reason)
+                        break
+                    }
+                    is SessionOutcome.Disconnected -> {
+                        if (outcome.uptimeMs >= 60_000L) {
+                            consecutiveFailures = 0
+                        } else {
+                            consecutiveFailures++
+                        }
+                        "Connection dropped"
+                    }
+                    is SessionOutcome.Recoverable -> {
+                        consecutiveFailures++
+                        outcome.reason
+                    }
+                }
+
+                val cfg = getSharedPreferences("config", MODE_PRIVATE)
+                val autoReconnect = cfg.getBoolean("auto_reconnect", true)
+                val maxRetries = cfg.getInt("reconnect_max_retries", 10).coerceIn(1, 50)
+                if (!autoReconnect) {
+                    showAlert("Bale VPN — disconnected", "Could not reach the server. Tap to reconnect.")
+                    break
+                }
+                if (consecutiveFailures > maxRetries) {
+                    Log.w(TAG, "VPN: circuit breaker tripped after $maxRetries attempts ($retryReason)")
+                    showAlert(
+                        "Bale VPN — stopped",
+                        "Auto-reconnect stopped after $maxRetries attempts ($retryReason)."
+                    )
+                    break
+                }
+
+                val attempt = consecutiveFailures.coerceAtLeast(1)
+                val delayMs = computeBackoffDelayMs(consecutiveFailures)
+                val delaySecs = delayMs / 1000L
+                isReconnecting = true
+                reconnectAttempt = attempt
+                reconnectMaxAttempts = maxRetries
+                reconnectRetryAtMs = System.currentTimeMillis() + delayMs
+                reconnectReason = retryReason
+                Log.i(TAG, "VPN: reconnecting in ${delaySecs}s (attempt $attempt/$maxRetries, reason=$retryReason)")
+                updateNotification("Reconnecting in ${delaySecs}s ($attempt/$maxRetries)…")
+                delay(delayMs)
+            }
+        } catch (e: CancellationException) {
+            Log.d(TAG, "VPN: reconnect loop cancelled (${e.message})")
+        } finally {
+            clearReconnectState()
+            stopVpn()
+        }
+    }
+
+    /** VPN bring-up for a single session. Returns a [SessionOutcome] so
+     *  [runVpnWithReconnect] can decide whether to retry with backoff. */
+    private suspend fun startVpnOnce(peerId: String): SessionOutcome {
+        var sessionScope: CoroutineScope? = null
+        try {
+            Log.d(TAG, "VPN: starting dial → $peerId")
+
+            BaleConnection.signaling ?: run {
+                Log.e(TAG, "VPN: BaleSignaling not initialised")
+                return SessionOutcome.Recoverable("Signaling not initialised")
+            }
+
+            if (!ensureWsUp()) {
+                Log.e(TAG, "VPN: WS not ready after 10s")
+                return SessionOutcome.Recoverable("WebSocket timeout")
+            }
+            Log.d(TAG, "VPN: WS ready")
+
+            val mgr = BaleConnection.clientMgr ?: run {
+                Log.e(TAG, "VPN: ClientTunnelManager not available (mode != client?)")
+                return SessionOutcome.Recoverable("Client manager unavailable")
+            }
+            val connected = kotlinx.coroutines.CompletableDeferred<Long>()
+            val disconnectedSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val subscribed = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val sScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            sessionScope = sScope
+            val sessionsJob = sScope.launch {
+                mgr.events
+                    .onSubscription {
+                        Log.i(TAG, "VPN: collector subscribed for peerId=$peerId")
+                        subscribed.complete(Unit)
+                    }
+                    .collect { ev ->
+                        Log.i(TAG, "VPN: collector received $ev (waiting for peerId=$peerId)")
+                        when (ev) {
+                            is SessionEvent.Connected -> if (ev.peerId == peerId && !connected.isCompleted) {
+                                connected.complete(ev.tunnelHandle)
+                            }
+                            is SessionEvent.Disconnected -> if (ev.peerId == peerId) {
+                                Log.d(TAG, "VPN: manager reported Disconnected for $peerId")
+                                if (!connected.isCompleted) {
+                                    connected.completeExceptionally(
+                                        IllegalStateException("Disconnected before connect"))
+                                }
+                                disconnectedSignal.complete(Unit)
+                            }
+                            is SessionEvent.Failed -> if (ev.peerId == peerId) {
+                                Log.w(TAG, "VPN: manager reported Failed for $peerId — never connected")
+                                if (!connected.isCompleted)
+                                    connected.completeExceptionally(
+                                        IllegalStateException("LK never reached Connected"))
+                                disconnectedSignal.complete(Unit)
+                            }
+                        }
+                    }
+            }
+            subscribed.await()
+
+            val placed = mgr.placeCall(peerId)
+            when (placed) {
+                PlaceCallResult.Ok               -> {}
+                PlaceCallResult.Rejected         -> {
+                    Log.w(TAG, "VPN: placeCall rejected")
+                    return SessionOutcome.Fatal("The server rejected the connection.", rejected = true)
+                }
+                PlaceCallResult.NotAuthenticated -> {
+                    Log.w(TAG, "VPN: placeCall not authenticated")
+                    return SessionOutcome.Fatal("Session expired — please sign in again.", rejected = false)
+                }
+                PlaceCallResult.NoPeer           -> {
+                    Log.w(TAG, "VPN: placeCall NoPeer")
+                    return SessionOutcome.Recoverable("Server did not answer")
+                }
+                PlaceCallResult.Transport        -> {
+                    Log.w(TAG, "VPN: placeCall Transport error")
+                    return SessionOutcome.Recoverable("Transport error")
+                }
+            }
+
+            val tunnelHandle = try {
+                connected.await()
+            } catch (e: Exception) {
+                Log.w(TAG, "VPN: connect wait failed: ${e.message}")
+                return SessionOutcome.Recoverable(e.message ?: "Connect failed")
+            }
+            val transport = LkTunnel(tunnelHandle)
+            this.transport = transport
+            this.sessionsJob = sessionsJob
+
+            val connectedAtMs = System.currentTimeMillis()
+            isConnected = true
+            updateNotification("VPN active")
+
+            // ── VPN / SOCKS5 mode selection ─────────────────────────────
+            //
+            // Two independent toggles, persisted by MainActivity. Both are
+            // read once at this point in startVpn — runtime toggles via the
+            // UI persist immediately but only take full effect on the NEXT
+            // Start cycle (TUN attach/detach at runtime would need a
+            // separate native API). SOCKS5 IS hot-toggleable via the
+            // companion `enableSocks5` / `disableSocks5` methods.
+            val cfg = getSharedPreferences("config", MODE_PRIVATE)
+            val vpnEnabled    = cfg.getBoolean("vpn_enabled",    true)
+            val socks5Enabled = cfg.getBoolean("socks5_enabled", false)
+            val socks5PortPref = cfg.getInt("socks5_port", 1080)
+            Log.d(TAG, "VPN: mode vpn=$vpnEnabled socks5=$socks5Enabled port=$socks5PortPref")
+
+            liveTransport = transport
+            socks5Port = 0
+            rxPkts = 0; rxBytes = 0; txPkts = 0; txBytes = 0
+
+            // The Rust core auto-warms the QUIC client when the LK
+            // tunnel transitions to Connected in client-role mode
+            // (no NAT / no QUIC server handle installed), so we
+            // don't need an explicit ensureQuicClient call here.
+            // First toggle of SOCKS5 will hit the already-up QUIC.
+
+            // Auto-enable SOCKS5 if the user toggled it on. The
+            // QUIC handshake to the peer's acceptor may race the
+            // peer's `start_server` call; Rust's `ensure_quic_client`
+            // retries with backoff for up to 30s so this call
+            // succeeds even when the server side comes up slightly
+            // after we do.
+            // SOCKS5 enable returns as soon as the listener binds — the
+            // QUIC handshake is warmed in the background on the Rust side
+            // (enable_socks5_server), so this no longer blocks VPN bring-up.
+            if (socks5Enabled) {
+                Log.d(TAG, "VPN: enabling SOCKS5 on port $socks5PortPref")
+                val bound = transport.enableSocks5Server(socks5PortPref)
+                if (bound != 0) {
+                    socks5Port = bound
+                    Log.d(TAG, "VPN: SOCKS5 listening on $bound")
+                } else {
+                    Log.w(TAG, "VPN: SOCKS5 enable failed")
+                }
+            }
+
+            if (!vpnEnabled) {
+                // VPN OFF: no TUN, no Builder().establish(). The tunnel
+                // is up + SOCKS5 may be listening; the service just
+                // parks until the user taps Disconnect. Apps on this
+                // device hit the network directly (or via the SOCKS5
+                // listener if they're configured to use it).
+                Log.d(TAG, "VPN: TUN skipped (vpn_enabled=false) — tunnel-only mode")
+                // Skip the TUN establish block below by jumping to the
+                // post-attach path. We accomplish this by wrapping the
+                // TUN block in an `if (vpnEnabled)` — see below.
+            }
+
+            if (vpnEnabled) {
+            // Establish TUN — tunnel is up and ready to carry packets.
+            // Client mode is implied by `attachTun`; no separate call needed.
+            //
+            // Bypass the VPN for our own app via addDisallowedApplication:
+            // every socket the app opens (Bale WS, LK signaling over Rust,
+            // LK media UDP via libwebrtc, gRPC-web auth) skips the TUN
+            // entirely. Required because the Rust LiveKit SDK doesn't
+            // expose a per-socket protect() hook or
+            // networkIgnoreMask = ADAPTER_TYPE_VPN, so we can't selectively
+            // bypass control-plane sockets the way we used to with the
+            // Kotlin LK SDK. Coarse but correct: nothing the app initiates
+            // ever loops through its own VPN.
+            //
+            // SOCKS5-forwarded destination sockets opened from this app
+            // therefore also bypass — LAN clients SOCKS5-ing through us
+            // reach destinations via the device's underlying WiFi/cellular
+            // directly, not via the Bale tunnel. Forcing them through the
+            // TUN with android_setsocknetwork() doesn't work: the bound
+            // socket exits TUN with src=WiFi-IP (no VPN address for a
+            // disallowed-app socket), and TUN-arrived replies are never
+            // delivered to the disallowed-app socket.
+            // IPv4-only carrier, IPv6 black-holed at the route layer to
+            // prevent leakage. We deliberately don't `addAddress(<v6>, …)`
+            // because Samsung Knox-patched devices reject every IPv6
+            // address we've tried (ULA `fd00::2`, doc-prefix `2001:db8::2`)
+            // at the JNI gate with `VpnJni: Invalid address`.
+            //
+            // `addRoute("::", 0)` steers v6 traffic into `tun0` so the
+            // device's underlying interface (WiFi / cellular) can't
+            // carry it — without this, v6 packets would just bypass
+            // the VPN entirely. With the route installed but no v6
+            // source address on the TUN, the kernel's source-address
+            // selection fails at `connect()` time with
+            // `EADDRNOTAVAIL`. Apps see the v6 attempt fail
+            // immediately and Happy Eyeballs falls back to v4 within
+            // ms. No leak, fast fallback.
+            //
+            // MTU sized to fit our payload inside a single Opus RTP
+            // packet. Opus RTP (RFC 7587) is one-Opus-frame-per-packet
+            // — no fragmentation framing — and the practical max
+            // payload is ~1275 B. Our wire frame is `FRAME_TYPE_IP`
+            // (1 B) + IP packet, so an MTU of 1200 keeps us safely
+            // below the Opus ceiling with headroom for RTP/SRTP/UDP/IP
+            // overhead on the wire.
+            val builder = Builder()
+                .setSession("Bale VPN")
+                .addAddress("10.8.0.2", 24)
+                .addRoute("::", 0)
+                .addDnsServer("8.8.8.8")
+                .addDnsServer("217.218.155.155") // Iran's DNS server
+                .setMtu(1000)
+                .addDisallowedApplication(packageName)
+
+            for ((addr, prefix) in PUBLIC_IPV4_ROUTES) builder.addRoute(addr, prefix)
+
+            val fd = builder.establish() ?: run { Log.e(TAG, "VPN: TUN establish failed"); return }
+            tunFd = fd
+            Log.d(TAG, "VPN: TUN up (10.8.0.2/24)")
+
+            // ParcelFileDescriptor.detachFd transfers fd ownership to
+            // native; we must NOT call tunFd.close() any more. The
+            // tunnel's Drop (on close()) closes the fd as part of
+            // native teardown.
+            transport.attachTun(fd.detachFd())
+            tunFd = null
+            Log.d(TAG, "VPN: native bridge attached")
+            } // end if (vpnEnabled)
+
+            // Poll the native counters so MainActivity's 500 ms tick can read
+            // them from the companion fields.
+            sScope.launch {
+                while (isActive) {
+                    val t = this@BaleVpnService.transport ?: break
+                    val s = t.stats()
+                    if (s != null && s.size == 4) {
+                        rxPkts = s[0]; rxBytes = s[1]
+                        txPkts = s[2]; txBytes = s[3]
+                    }
+                    delay(500)
+                }
+            }
+
+            // Park until the LK tunnel disconnects or the service stops.
+            Log.d(TAG, "VPN: connected ✓ — yielding to native dispatcher")
+            try {
+                disconnectedSignal.await()
+            } catch (_: CancellationException) {
+                return SessionOutcome.CleanStop
+            }
+            return SessionOutcome.Disconnected(System.currentTimeMillis() - connectedAtMs)
+        } catch (e: CancellationException) {
+            Log.d(TAG, "VPN: startVpnOnce cancelled (${e.message})")
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "startVpnOnce: exception: ${e::class.simpleName}: ${e.message}", e)
+            return SessionOutcome.Recoverable(e.message ?: "Unexpected error")
+        } finally {
+            sessionScope?.cancel()
+        }
+    }
+
+    @Synchronized
+    private fun cleanupSession() {
+        isConnected = false
+        sessionsJob?.cancel(); sessionsJob = null
+        transport?.disconnect(); transport = null
+        liveTransport = null
+        tunFd?.close(); tunFd = null
+        socks5Port = 0
+    }
+
+    @Synchronized
+    private fun stopVpn() {
+        if (stopped) return
+        stopped = true
+        Log.d(TAG, "stopVpn: isRunning=$isRunning isConnected=$isConnected")
+        isRunning = false
+        clearReconnectState()
+        cleanupSession()
+        try { wakeLock?.release() } catch (_: Exception) {}
+        wakeLock = null
+        dialedPeerId = null
+        scope.coroutineContext.cancelChildren()
+        stopSelf()
+    }
+
+
+    override fun onDestroy() {
+        Log.d(TAG, "VpnService: onDestroy")
+        stopVpn()
+        scope.cancel()
+        teardownScope.cancel()
+        instance = null
+        super.onDestroy()
+    }
+
+    // ── Notification ──────────────────────────────────────────────────────────────
+
+    private fun updateNotification(text: String) {
+        if (!isRunning) return
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
+        } catch (_: Exception) {}
+    }
+
+    private fun buildNotification(text: String = "VPN active"): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java)
+            val ch  = NotificationChannel(CHANNEL, "VPN", NotificationManager.IMPORTANCE_LOW)
+            ch.setShowBadge(false)
+            mgr.createNotificationChannel(ch)
+        }
+        val builder = Notification.Builder(this, CHANNEL)
+            .setContentTitle("Bale VPN")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setOngoing(true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+        }
+        return builder.build()
+    }
+
+    // Separate channel + notification id for "VPN dropped" alerts. The ongoing
+    // foreground notification uses CHANNEL/NOTIF_ID; alerts must be a different
+    // id so they don't replace each other, and a different channel so the user
+    // gets sound/vibration despite the foreground channel being LOW importance.
+    private fun showAlert(title: String, text: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java)
+            val ch  = NotificationChannel(ALERT_CHANNEL, "VPN alerts", NotificationManager.IMPORTANCE_HIGH)
+            mgr.createNotificationChannel(ch)
+        }
+        val tap = android.app.PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = Notification.Builder(this, ALERT_CHANNEL)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setAutoCancel(true)
+            .setContentIntent(tap)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(ALERT_NOTIF_ID, n)
+    }
+
+}
