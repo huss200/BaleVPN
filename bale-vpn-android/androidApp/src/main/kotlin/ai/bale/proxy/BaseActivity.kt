@@ -5,12 +5,18 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.Menu
 import android.view.MenuItem
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -21,10 +27,8 @@ import androidx.core.content.ContextCompat
 
 /**
  * Common parent for every Activity in the app. Provides the action-bar overflow
- * menu (About / TCP debug / View app logs) so it's available everywhere — login
- * flow, contacts, server clients management, etc. Subclasses can still inflate
- * their own menu XML or call menu.add(...) on top of this; just call super
- * before/after their additions.
+ * menu (About / TCP debug / View app logs) and the session-once floating
+ * bilingual welcome banner + Instagram helper.
  */
 abstract class BaseActivity : AppCompatActivity() {
 
@@ -32,13 +36,99 @@ abstract class BaseActivity : AppCompatActivity() {
         const val MENU_ABOUT     = 1001
         const val MENU_TCP_DEBUG = 1002
         const val MENU_APP_LOGS  = 1003
-        const val ABOUT_EMAIL    = "kookoo.sabzy@proton.me"
-        const val ABOUT_REPO     = "https://github.com/kookoo1sabzy/BaleVPN"
-        // GitHub auto-redirects this to the most recent non-prerelease's HTML
-        // page; the user picks the APK from there. We don't link the asset
-        // directly because release filenames are versioned and there's no
-        // stable "latest APK" URL without renaming the gradle output.
-        const val ABOUT_LATEST   = "https://github.com/kookoo1sabzy/BaleVPN/releases/latest"
+        const val DEV_NAME       = "Hussein Ali"
+        const val DEV_IG_HANDLE  = "pt2b"
+        const val DEV_IG_URL     = "https://instagram.com/pt2b"
+        const val ABOUT_REPO     = "https://github.com/huss200/BaleVPN"
+        const val ABOUT_LATEST   = "https://github.com/huss200/BaleVPN/releases/latest"
+        @Volatile
+        private var welcomeShown = false
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!welcomeShown) {
+            welcomeShown = true
+            window.decorView.post {
+                if (!isFinishing && !isDestroyed) {
+                    showWelcomeBanner()
+                }
+            }
+        }
+    }
+
+    private fun showWelcomeBanner() {
+        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
+        val dp = resources.displayMetrics.density
+
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            val hPad = (16 * dp).toInt()
+            val vPad = (12 * dp).toInt()
+            setPadding(hPad, vPad, hPad, vPad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EE1E293B"))
+                cornerRadius = 16 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), Color.parseColor("#6638BDF8"))
+            }
+            elevation = 8 * dp
+            isClickable = true
+            isFocusable = true
+        }
+
+        banner.addView(TextView(this).apply {
+            text = "مرحباً بك في Bale VPN • تطوير: $DEV_NAME (@$DEV_IG_HANDLE)"
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+        })
+        banner.addView(TextView(this).apply {
+            text = "Welcome to Bale VPN • By $DEV_NAME (@$DEV_IG_HANDLE)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            setPadding(0, (3 * dp).toInt(), 0, 0)
+        })
+
+        val lp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+        ).apply {
+            val side = (16 * dp).toInt()
+            val top = (12 * dp).toInt()
+            setMargins(side, top, side, 0)
+        }
+
+        root.addView(banner, lp)
+        banner.alpha = 0f
+        banner.translationY = -24 * dp
+        banner.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(260L)
+            .start()
+
+        var dismissed = false
+        val dismiss = {
+            if (!dismissed) {
+                dismissed = true
+                banner.animate()
+                    .alpha(0f)
+                    .translationY(-24 * dp)
+                    .setDuration(280L)
+                    .withEndAction { (banner.parent as? ViewGroup)?.removeView(banner) }
+                    .start()
+            }
+        }
+
+        banner.setOnClickListener {
+            dismiss()
+            openInstagram()
+        }
+        Handler(Looper.getMainLooper()).postDelayed({ dismiss() }, 3200L)
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -89,30 +179,37 @@ abstract class BaseActivity : AppCompatActivity() {
         }
 
         layout.addView(TextView(this).apply {
-            text     = "“Voices that can’t be silenced.”"
-            textSize = 16f
-            typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+            text     = "مرحباً بك في تطبيق Bale VPN\nتطوير: $DEV_NAME"
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
             gravity  = Gravity.CENTER_HORIZONTAL
-            setPadding(0, 0, 0, (24 * dp).toInt())
+            setPadding(0, 0, 0, (6 * dp).toInt())
         })
         layout.addView(TextView(this).apply {
-            text     = "For bug reports and ideas, contact:"
+            text     = "Welcome to Bale VPN\nDeveloped by $DEV_NAME"
             textSize = 14f
+            alpha    = 0.85f
+            gravity  = Gravity.CENTER_HORIZONTAL
+            setPadding(0, 0, 0, (16 * dp).toInt())
+        })
+        layout.addView(TextView(this).apply {
+            text     = "Instagram / إنستغرام:"
+            textSize = 13f
             gravity  = Gravity.CENTER_HORIZONTAL
             setPadding(0, 0, 0, (4 * dp).toInt())
         })
         layout.addView(TextView(this).apply {
-            text       = ABOUT_EMAIL
+            text       = "@$DEV_IG_HANDLE"
             textSize   = 15f
             typeface   = Typeface.MONOSPACE
             gravity    = Gravity.CENTER_HORIZONTAL
             paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
             setTextColor(ContextCompat.getColor(context, android.R.color.holo_blue_dark))
-            setOnClickListener { sendEmail(ABOUT_EMAIL) }
+            setOnClickListener { openInstagram() }
         })
         layout.addView(TextView(this).apply {
-            text     = "Source code:"
-            textSize = 14f
+            text     = "GitHub Repository / مستودع المشروع:"
+            textSize = 13f
             gravity  = Gravity.CENTER_HORIZONTAL
             setPadding(0, (16 * dp).toInt(), 0, (4 * dp).toInt())
         })
@@ -126,8 +223,8 @@ abstract class BaseActivity : AppCompatActivity() {
             setOnClickListener { openUrl(ABOUT_REPO) }
         })
         layout.addView(TextView(this).apply {
-            text     = "Download the latest APK from:"
-            textSize = 14f
+            text     = "Latest APK / أحدث الإصدارات:"
+            textSize = 13f
             gravity  = Gravity.CENTER_HORIZONTAL
             setPadding(0, (16 * dp).toInt(), 0, (4 * dp).toInt())
         })
@@ -225,6 +322,16 @@ abstract class BaseActivity : AppCompatActivity() {
         try { startActivity(intent) }
         catch (_: ActivityNotFoundException) {
             Toast.makeText(this, "No email app installed; address: $address", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    protected fun openInstagram() {
+        val appIntent = Intent(Intent.ACTION_VIEW, Uri.parse("http://instagram.com/_u/$DEV_IG_HANDLE"))
+            .setPackage("com.instagram.android")
+        try {
+            startActivity(appIntent)
+        } catch (_: ActivityNotFoundException) {
+            openUrl(DEV_IG_URL)
         }
     }
 

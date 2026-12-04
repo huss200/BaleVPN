@@ -127,6 +127,10 @@ class MainActivity : BaseActivity() {
         btnManageClients   = findViewById(R.id.btnManageAdmission)
         btnLogout     = findViewById(R.id.btnLogout)
 
+        findViewById<View>(R.id.cardDevBadge)?.setOnClickListener {
+            openInstagram()
+        }
+
         applyMode(Mode.fromStorage(prefs.getString("mode", null)))
 
         toggleMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
